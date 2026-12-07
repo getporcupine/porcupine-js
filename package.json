@@ -1,0 +1,44 @@
+{
+  "name": "@getporcupine/browser",
+  "version": "0.49.0",
+  "description": "Cookieless browser analytics for Porcupine",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/getporcupine/porcupine-js.git"
+  },
+  "homepage": "https://github.com/getporcupine/porcupine-js#readme",
+  "bugs": {
+    "url": "https://github.com/getporcupine/porcupine-js/issues"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./porcupine.js": "./dist/porcupine.js"
+  },
+  "files": [
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/porcupine.js"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "build": "tsc --emitDeclarationOnly && node build.mjs",
+    "prepack": "npm run build",
+    "release:assets": "node scripts/release-assets.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
