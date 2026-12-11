@@ -1,5 +1,8 @@
 import { buildMetadata, exception } from './exceptions.js'
 
+// Replaced at build time with the package version.
+declare const SDK_VERSION: string
+
 export interface BrowserOptions {
   api_host: string
   /** Queue one $pageview during browser init. Defaults to true. */
@@ -453,7 +456,7 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     const timestamp = new Date().toISOString()
     let json: string
     try {
-      const props: Record<string, unknown> = { __proto__: null, ...properties }
+      const props: Record<string, unknown> = { __proto__: null, ...properties, $lib: 'porcupine-browser', $lib_version: SDK_VERSION }
       // The PostHog endpoint treats this field as another credential.
       delete props.token
       if (typeof props.toJSON === 'function') delete props.toJSON

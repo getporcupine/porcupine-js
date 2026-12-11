@@ -7,6 +7,7 @@ import { init, initCloud } from '../dist/index.js'
 
 const key = 'pc_ci_test'
 const api_host = 'https://analytics.example.test'
+const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 const start = Date.parse('2026-01-01T10:00:00.000Z')
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
@@ -40,6 +41,12 @@ function page(t, respond = call => durable(call.payload.batch.length)) {
   const calls = []
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const call = { url, options, payload: JSON.parse(options.body) }
+    for (const { properties } of call.payload.batch ?? []) {
+      // Remove the expected stamp so that tests compare caller properties.
+      if (properties.$lib !== 'porcupine-browser' || properties.$lib_version !== version) continue
+      delete properties.$lib
+      delete properties.$lib_version
+    }
     calls.push(call)
     return respond(call, calls.length)
   })
@@ -110,6 +117,19 @@ test('queues one bare pageview, snapshots explicit properties and sends the cook
   assert.equal(second.event, 'signed_up')
   assert.deepEqual(second.properties, { plan: { tier: 'pro' } })
   assert.notEqual(first.uuid, second.uuid)
+})
+
+test('every event carries the SDK name and version, which callers cannot replace', async t => {
+  const { calls, connect, tick } = page(t)
+  const client = connect()
+  client.capture('signed_up', { $lib: 'web', $lib_version: '0.0.0' })
+  client.captureException(new Error('failed'))
+  await tick(1000)
+  const events = calls.flatMap(call => JSON.parse(call.options.body).batch)
+  assert.deepEqual(events.map(event => [event.event, event.properties.$lib, event.properties.$lib_version]), [
+    ['signed_up', 'porcupine-browser', version],
+    ['$exception', 'porcupine-browser', version],
+  ])
 })
 
 test('Cloud quickstart sends a pageview and the captured event to Porcupine Cloud', async t => {

@@ -52,6 +52,7 @@ have already received. Delay initialization until your app allows capture.
 The SDK holds events in memory and sends fetch requests without credentials or
 a referrer. It uses no cookies, browser storage, or client-side fingerprinting,
 and collects no URL, page title, campaign tags, or referrer automatically.
+Each event includes the SDK's name and version as `$lib` and `$lib_version`.
 By default, Porcupine estimates daily visitors using a pseudonym based on the
 project, client IP, and HTTP User-Agent. Pass only the custom properties you
 intend to send.
