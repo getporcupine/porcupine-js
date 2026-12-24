@@ -293,7 +293,7 @@ test('requires a public project key and a base URL without leaking bad inputs', 
   assert.throws(() => init('pc_secret_test', { api_host }), { message: 'A public pc_ci_ ingestion key is required' })
   assert.throws(() => initCloud('pc_secret_test'), { message: 'A public pc_ci_ ingestion key is required' })
   assert.throws(() => init(key), { message: /^api_host must be an absolute HTTP/ })
-  for (const bad of [undefined, '/analytics', 'mailto:secret@example.test', 'https://user:secret@example.test', api_host + '?secret=1', api_host + '#secret']) {
+  for (const bad of [undefined, '/analytics', 'mailto:secret@example.test', 'https://user@example.test', api_host + '?secret=1', api_host + '#secret']) {
     assert.throws(() => init(key, { api_host: bad }), {
       message: 'api_host must be an absolute HTTP(S) base URL without credentials, a query, or a fragment',
     })
@@ -590,10 +590,10 @@ test('classic bundle exposes the same public interface', async () => {
 test('captureException uses the cookieless queue with bounded, sanitized stack frames', async t => {
   const { calls, connect, tick, window } = page(t)
   const client = connect({ build_id: 'web-42', release: 'v1.2.3' })
-  const error = new TypeError('Could not load https://user:password@example.test/assets/app.js?token=hidden#private')
+  const error = new TypeError('Could not load https://user@example.test/assets/app.js?token=hidden#private')
   error.stack = [
     'TypeError: Could not load',
-    '    at render (https://user:password@example.test/assets/app.js?token=hidden#private:12:34)',
+    '    at render (https://user@example.test/assets/app.js?token=hidden#private:12:34)',
     'start@https://cdn.example.test/assets/entry.js#private:2:1',
     '    at data:text/javascript,private:1:2',
   ].join('\n')

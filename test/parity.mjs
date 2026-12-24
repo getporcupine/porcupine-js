@@ -54,6 +54,7 @@ async function journey(browser, { posthog, builtInEvents }) {
   const events = []
   const unexpected = []
   try {
+    page.setDefaultTimeout(5000)
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -69,7 +70,7 @@ async function journey(browser, { posthog, builtInEvents }) {
         if (url.pathname === '/flags/') return route.fulfill({ json: flags })
         if (['/batch/', '/i/v0/e/', '/e/', '/capture/'].includes(url.pathname)) {
           const wire = request.postDataJSON()
-          const batch = wire.batch ?? [wire].flat()
+          const batch = Array.isArray(wire) ? wire : wire.batch ?? [wire]
           events.push(...batch)
           return route.fulfill({ json: { status: 1, durability: 'buffered', received: batch.length } })
         }
@@ -130,11 +131,17 @@ async function journey(browser, { posthog, builtInEvents }) {
     const exit = posthog || builtInEvents === 'all'
       ? page.waitForResponse(response => response.request().postData()?.includes('"$pageleave"'), { timeout: 5000 })
       : undefined
-    await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide')))
+    await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent('pagehide'))
+      if (window.Porcupine) client.flush()
+    })
     await exit
     await page.waitForLoadState('networkidle')
     assert.deepEqual(unexpected, [])
     return events
+  } catch (error) {
+    const profile = posthog ? (posthog === stock ? 'stock' : 'full') : builtInEvents
+    throw new Error(JSON.stringify({ profile, unexpected, received: events.map(e => e.event) }), { cause: error })
   } finally {
     await page.close()
   }
@@ -170,7 +177,7 @@ function context(events) {
     assert.ok(e.properties.$lib && e.properties.$lib_version)
   }
   const fields = ['$current_url', '$host', '$pathname', '$browser', '$os', '$browser_language',
-    '$viewport_width', '$viewport_height', '$referring_domain', 'utm_source', 'utm_campaign']
+    '$timezone', '$screen_width', '$screen_height', '$viewport_width', '$viewport_height', '$referring_domain', 'utm_source', 'utm_campaign']
   return Object.fromEntries(fields.map(key => [key, custom[0][key]]))
 }
 

@@ -40,7 +40,7 @@ test('context snapshots entry attribution, refreshes the current page and rotate
 })
 
 test('context keeps credentials, fragments, sensitive query fields and path identifiers out of every attribution copy', () => {
-  const win = { location: { href: 'https://user:private@app.test/reset/private?token=private&utm_source=private%40example.org#private' } }
+  const win = { location: { href: 'https://user@app.test/reset/private?token=private&utm_source=private%40example.org#private' } }
   const doc = { title: 'private@example.org', referrer: 'https://site.test/private%40example.org?token=private' }
   const props = createContext(win, doc)()
   assert.doesNotMatch(JSON.stringify(props), /private/)

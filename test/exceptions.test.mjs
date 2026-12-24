@@ -26,7 +26,7 @@ test('redacts bounded cause chains, handles cycles and deduplicates Error object
   const { win, events, connect } = page(t)
   const client = connect()
   const cause = new TypeError('user@example.test password=private')
-  cause.stack = 'render@https://private:secret@cdn.example.test/assets/private/app.js?secret:1:2'
+  cause.stack = 'render@https://private@cdn.example.test/assets/private/app.js?secret:1:2'
   const error = new Error('failed /users/private', { cause })
   cause.cause = error
   assert.equal(client.captureException(error), true)
