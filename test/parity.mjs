@@ -66,6 +66,20 @@ async function journey(browser, { posthog, builtInEvents }) {
   })
   const events = []
   const unexpected = []
+  const all = posthog === full || builtInEvents === 'all'
+
+  async function waitForEvents(counts, requirePaint = false) {
+    const expected = Object.entries(counts)
+    const paints = () => properties(events, '$web_vitals').filter(p => Number.isFinite(p.$web_vitals_FCP_value))
+    const pending = () => expected.some(([name, count]) => properties(events, name).length < count) ||
+      (requirePaint && !paints().length)
+    const deadline = Date.now() + 5000
+    while (pending() && !unexpected.length && Date.now() < deadline) await delay(20)
+    assert.deepEqual(unexpected, [])
+    for (const [name, count] of expected) assert.equal(properties(events, name).length, count, name)
+    if (requirePaint) assert.equal(paints().length, 1, 'FCP')
+  }
+
   try {
     page.setDefaultTimeout(5000)
     await page.context().route('**/*', async route => {
@@ -118,7 +132,8 @@ async function journey(browser, { posthog, builtInEvents }) {
     // Give the first click a full detection window without an observable response.
     // The following three clicks are immediately followed by submit and scroll.
     await page.locator('button').click()
-    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 1200)))
+    if (all) await waitForEvents({ $dead_click: 1 })
+    else await delay(1200) // Allow the same detection window to catch excluded collectors.
     await page.locator('select').selectOption({ label: 'Large' })
     await page.locator('button').click({ clickCount: 3 })
     await page.evaluate(() => {
@@ -151,14 +166,19 @@ async function journey(browser, { posthog, builtInEvents }) {
       dispatchEvent(new PageTransitionEvent('pagehide'))
       if (window.Porcupine) client.flush()
     })
-    // Wait for the decoded event, including when Chromium sends it as a beacon.
-    const last = posthog || builtInEvents === 'all' ? '$pageleave' : builtInEvents[0] ?? 'checkout_started'
-    const count = last === '$pageview' ? 4 : 1
-    const deadline = Date.now() + 5000
-    while (properties(events, last).length < count && !unexpected.length && Date.now() < deadline) await delay(20)
-    assert.equal(properties(events, last).length, count, last)
-    await page.waitForLoadState('networkidle')
-    assert.deepEqual(unexpected, [])
+    // A pageleave can arrive before a separate exception batch, even when the
+    // initial page load has already reached networkidle. Check the decoded bodies.
+    const expected = { checkout_started: 1 }
+    if (all || posthog) {
+      Object.assign(expected, {
+        $pageview: all ? 4 : 1, $pageleave: 1, $autocapture: 6,
+        $feature_flag_called: 1, $exception: all ? 4 : 1,
+      })
+      if (all) Object.assign(expected, { $dead_click: 1, $rageclick: 1, $copy_autocapture: 1 })
+    } else if (builtInEvents.includes('$pageview')) {
+      expected.$pageview = 4
+    }
+    await waitForEvents(expected, all)
     return events
   } catch (error) {
     const profile = posthog ? (posthog === stock ? 'stock' : 'full') : builtInEvents
