@@ -1,6 +1,6 @@
 {
   "name": "@getporcupine/browser",
-  "version": "0.50.0",
+  "version": "0.51.0",
   "description": "Cookieless browser analytics for Porcupine",
   "type": "module",
   "license": "MIT",
@@ -24,7 +24,10 @@
   "files": [
     "dist/index.js",
     "dist/index.d.ts",
-    "dist/porcupine.js"
+    "dist/porcupine.js",
+    "dist/dom.d.ts",
+    "dist/profiles.d.ts",
+    "LICENSE.web-vitals"
   ],
   "publishConfig": {
     "access": "public",
@@ -35,10 +38,14 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "build": "tsc --emitDeclarationOnly && node build.mjs",
     "prepack": "npm run build",
-    "release:assets": "node scripts/release-assets.mjs"
+    "release:assets": "node scripts/release-assets.mjs",
+    "test:parity": "node --test test/parity.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
-    "typescript": "5.9.3"
+    "playwright": "1.65.0",
+    "posthog-js": "1.458.8",
+    "typescript": "5.9.3",
+    "web-vitals": "5.1.0"
   }
 }

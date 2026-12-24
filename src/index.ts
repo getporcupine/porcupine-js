@@ -1,4 +1,47 @@
-import { buildMetadata, exception } from './exceptions.js'
+import { buildMetadata, createExceptions } from './exceptions.js'
+import { createContext } from './context.js'
+import { installDom, type DomFields } from './dom.js'
+import { installNavigation, eventUUID } from './navigation.js'
+import { createProfiles, type ProfileMethods } from './profiles.js'
+import { installVitals } from './vitals.js'
+
+const catalog = [
+  '$pageview', '$pageleave', '$bot_pageview', '$screen', '$autocapture', '$dead_click',
+  '$rageclick', '$copy_autocapture', '$web_vitals', '$exception', '$feature_flag_called',
+  '$experiment_exposure',
+] as const
+export type BuiltInEvent = typeof catalog[number]
+type Props = Record<string, unknown>
+export interface ClientOptions extends Omit<BrowserOptions, 'api_host'> {
+  api_host?: string
+  builtInEvents: 'all' | readonly BuiltInEvent[]
+  identity?: 'daily' | 'memory'
+  context?: boolean
+  profiles?: boolean
+  dom?: DomFields
+  capture_console_errors?: boolean
+  beforeSend?: (event: string, properties: Props) => Props | null
+}
+
+function selection(value: ClientOptions['builtInEvents']) {
+  if (value === 'all') return new Set<string>(catalog)
+  if (!Array.isArray(value)) throw new TypeError('builtInEvents must be "all" or a list of built-in names')
+  const result = new Set<string>()
+  for (const name of value) {
+    if (!catalog.includes(name)) throw new TypeError('Unknown built-in event')
+    result.add(name)
+  }
+  return result
+}
+
+export function createClient(publicKey: string, options: ClientOptions): BrowserClient {
+  const selected = selection(options?.builtInEvents)
+  if (options.identity !== undefined && options.identity !== 'memory' && options.identity !== 'daily') {
+    throw new TypeError('Unknown identity mode')
+  }
+  if (options.identity === 'daily' && options.profiles) throw new TypeError('Daily IDs cannot be linked')
+  return startClient(publicKey, { ...options, api_host: options.api_host ?? 'https://api.getporcupine.eu' }, selected)
+}
 
 // Replaced at build time with the package version.
 declare const SDK_VERSION: string
@@ -23,15 +66,20 @@ export interface FeatureFlagContext {
   /** Omit to generate an anonymous ID for this client. */
   distinct_id?: string
   person_properties?: Readonly<Record<string, unknown>>
+  groups?: Readonly<Record<string, string>>
+  group_properties?: Readonly<Record<string, Readonly<Record<string, unknown>>>>
+  flag_keys?: readonly string[]
 }
 
-export interface BrowserClient {
+export interface BrowserClient extends ProfileMethods {
+  flush(): void
+  onFeatureFlags(listener: (success: boolean) => void): () => void
   /** Return whether the event entered the local queue. */
   capture(event: string, properties?: Readonly<Record<string, unknown>>): boolean
   /** Return whether the exception entered the local queue. */
   captureException(error: unknown): boolean
-  getFeatureFlag(key: string): FeatureFlagValue | undefined
-  isFeatureEnabled(key: string): boolean | undefined
+  getFeatureFlag(key: string, options?: { send_event?: boolean }): FeatureFlagValue | undefined
+  isFeatureEnabled(key: string, options?: { send_event?: boolean }): boolean | undefined
   /** Read the decoded payload without tracking an exposure. */
   getFeatureFlagPayload(key: string): FeatureFlagPayload | undefined
   /** Wait for the current evaluation. Resolves false if it fails or is superseded. */
@@ -64,7 +112,7 @@ const exceptionWindowMs = 60_000
 const browserEvents = new Set(['$pageview', '$pageleave', '$autocapture', '$screen', '$exception', '$feature_flag_called'])
 const cookieless = '$posthog_cookieless'
 
-type Flag = { value: FeatureFlagValue; payload?: string }
+type Flag = { value: FeatureFlagValue; payload?: string; metadata?: Props; reason?: Props }
 type FlagSnapshot = { flags: Map<string, Flag>; requestId: string; partial: boolean }
 
 type QueuedEvent = { json: string; bytes: number; expiresAt: number }
@@ -108,17 +156,11 @@ function flagSnapshot(value: unknown): FlagSnapshot | undefined {
     const payload = isRecord(flag.metadata) && typeof flag.metadata.payload === 'string'
       ? flag.metadata.payload
       : undefined
-    flags.set(key, { value: flag.enabled ? (flag.variant ?? true) : false, payload })
+    flags.set(key, { value: flag.enabled ? (flag.variant ?? true) : false, payload,
+      metadata: isRecord(flag.metadata) ? flag.metadata : undefined,
+      reason: isRecord(flag.reason) ? flag.reason : undefined })
   }
   return { flags, requestId: value.requestId, partial: value.errorsWhileComputingFlags }
-}
-
-function eventUUID(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6] & 0x0f) | 0x40
-  bytes[8] = (bytes[8] & 0x3f) | 0x80
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
-  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
 function retryAfter(value: string | null): number | undefined {
@@ -146,7 +188,7 @@ function acknowledgment(value: unknown, count: number): Outcome {
   if (!('status' in value) || value.status !== 1 || !('durability' in value) || 'code' in value || 'error' in value) {
     return 'retry'
   }
-  if (value.durability === 'buffered' && 'received' in value && value.received === count) {
+  if ((value.durability === 'buffered' || value.durability === 'durable') && 'received' in value && value.received === count) {
     return 'accepted'
   }
   if (
@@ -166,7 +208,12 @@ export function initCloud(publicKey: string, options?: CloudBrowserOptions): Bro
   return init(publicKey, { ...options, api_host: 'https://api.getporcupine.eu' })
 }
 
-export function init(publicKey: string, options: BrowserOptions): BrowserClient {
+export function init(publicKey: string, options: BrowserOptions | (ClientOptions & { api_host: string })): BrowserClient {
+  if (options && 'builtInEvents' in options) return createClient(publicKey, options)
+  return startClient(publicKey, options)
+}
+
+function startClient(publicKey: string, options: BrowserOptions & Partial<ClientOptions>, selected?: Set<string>): BrowserClient {
   if (typeof publicKey !== 'string' || !/^pc_ci_[a-zA-Z0-9_-]{1,128}$/.test(publicKey)) {
     throw new TypeError('A public pc_ci_ ingestion key is required')
   }
@@ -190,8 +237,21 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
   const release = buildMetadata(options.release)
   let exceptionWindowEnds = 0
   let exceptionCount = 0
-  let capturingException = false
-  let distinctId = cookieless
+  const legacy = selected === undefined
+  const allowed = (name: string) => enabled && (selected ?? browserEvents).has(name)
+  const daily = options.identity === 'daily'
+  let distinctId = legacy || daily ? cookieless : eventUUID()
+  let session = ''
+  let lastActivity = 0
+  let sessionStart = 0
+  let viewId: string | undefined
+  const withContext = !legacy && options.context !== false && !!pageWindow && !!pageDocument
+  const windowId = withContext && !daily ? eventUUID() : undefined
+  let context = withContext ? createContext(pageWindow, pageDocument) : undefined
+  const listeners = new Set<(success: boolean) => void>()
+  let lastResult: boolean | undefined
+  const cleanup: (() => void)[] = []
+  let flagIdentity = distinctId
   let flagsBody = ''
   let snapshot: FlagSnapshot | undefined
   let flagRequest: { controller: AbortController; result: Promise<boolean> } | undefined
@@ -203,7 +263,15 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     if (flagRequest) return flagRequest.result
     const controller = new AbortController()
     const body = flagsBody
-    flagResult = Promise.resolve().then(() => loadFlags(flagsEndpoint, controller, body))
+    flagResult = Promise.resolve().then(() => loadFlags(flagsEndpoint, controller, body)).then(success => {
+      if (!controller.signal.aborted && enabled && flagsBody === body) {
+        lastResult = success
+        for (const listener of listeners) {
+          try { listener(success) } catch { /* Isolate subscriber errors. */ }
+        }
+      }
+      return success
+    })
     flagRequest = { controller, result: flagResult }
     return flagResult
   }
@@ -237,6 +305,13 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     }
   }
 
+  function onFeatureFlags(listener: (success: boolean) => void) {
+    if (!enabled) return () => {}
+    listeners.add(listener)
+    if (lastResult !== undefined) listener(lastResult)
+    return () => { listeners.delete(listener) }
+  }
+
   function setFeatureFlagContext(context?: FeatureFlagContext): Promise<boolean> {
     if (!flagsEndpoint || !enabled) return Promise.resolve(false)
     const nextId = context?.distinct_id ?? eventUUID()
@@ -245,37 +320,59 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     }
     const properties = context?.person_properties
     if (properties !== undefined && !isRecord(properties)) throw new TypeError('person_properties must be an object')
-    const nextBody = JSON.stringify({ api_key: publicKey, distinct_id: nextId, person_properties: properties })
+    const nextBody = JSON.stringify({ api_key: publicKey, distinct_id: nextId, person_properties: properties,
+      groups: context?.groups, group_properties: context?.group_properties, flag_keys: context?.flag_keys })
     if (nextBody === flagsBody) return reloadFeatureFlags()
     flagRequest?.controller.abort()
     flagRequest = undefined
     snapshot = undefined
-    distinctId = nextId
+    lastResult = undefined
+    flagIdentity = nextId
+    if (!daily) distinctId = nextId
     flagsBody = nextBody
     return reloadFeatureFlags()
   }
 
-  function readFlag(key: string): Flag | undefined {
+  function readFlag(key: string, send: boolean): Flag | undefined {
     const flag = snapshot?.flags.get(key)
-    if (!flag || !snapshot) return undefined
-    let flags = exposures.get(distinctId)
-    if (!flags) exposures.set(distinctId, flags = new Map())
-    let values = flags.get(key)
-    if (!values) flags.set(key, values = new Set())
-    if (!values.has(flag.value) && capture('$feature_flag_called', {
+    if (!flag || !snapshot || !send || daily) return flag
+    const metadata = flag.metadata
+    const props: Props = {
       $feature_flag: key,
       $feature_flag_response: flag.value,
       $feature_flag_request_id: snapshot.requestId,
-    })) values.add(flag.value)
+    }
+    if (!legacy && metadata) {
+      props.$feature_flag_id = metadata.id
+      props.$feature_flag_version = metadata.version
+    }
+    function once(event: string, scope: string, value: FeatureFlagValue, properties: Props) {
+      if (!allowed(event)) return
+      let flags = exposures.get(flagIdentity)
+      if (!flags) exposures.set(flagIdentity, flags = new Map())
+      let values = flags.get(scope)
+      if (!values) flags.set(scope, values = new Set())
+      if (!values.has(value) && capture(event, properties)) values.add(value)
+    }
+    once('$feature_flag_called', key, flag.value, props)
+    if (metadata?.config_version === 2 && flag.reason?.code === 'experiment_split' &&
+        metadata.rule_type === 'experiment' && typeof metadata.rule_id === 'string' &&
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(metadata.rule_id) &&
+        typeof metadata.variant_key === 'string') {
+      once('$experiment_exposure', JSON.stringify([key, metadata.rule_id]), metadata.variant_key, {
+        ...props, $feature_flag_variant_key: metadata.variant_key,
+        $feature_flag_rule_id: metadata.rule_id, locally_evaluated: false,
+      })
+    }
     return flag
   }
 
-  function getFeatureFlag(key: string): FeatureFlagValue | undefined {
-    return readFlag(key)?.value ?? (snapshot && !snapshot.partial ? false : undefined)
+  function getFeatureFlag(key: string, options?: { send_event?: boolean }): FeatureFlagValue | undefined {
+    return readFlag(key, options?.send_event !== false)?.value ?? (snapshot && !snapshot.partial ? false : undefined)
   }
 
-  function isFeatureEnabled(key: string): boolean | undefined {
-    const value = getFeatureFlag(key)
+  function isFeatureEnabled(key: string, options?: { send_event?: boolean }): boolean | undefined {
+    const value = getFeatureFlag(key, options)
     return value === undefined ? undefined : value !== false
   }
 
@@ -448,19 +545,49 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     return enabled && pendingEvents < maxQueueEvents && pendingBytes < maxQueueBytes
   }
 
-  function capture(event: string, properties: Readonly<Record<string, unknown>> = {}): boolean {
-    if (!hasSpace() || typeof event !== 'string' || event.length > 500 || !event.trim() || encoder.encode(event).length > 500) return false
-    if ((event.startsWith('$') && !browserEvents.has(event)) || !properties || typeof properties !== 'object' || Array.isArray(properties)) {
-      return false
+  function capture(event: string, properties: Readonly<Props> = {}): boolean {
+    if (typeof event !== 'string' || (event.trimStart().startsWith('$') && !allowed(event))) return false
+    return enqueueEvent(event, properties, distinctId)
+  }
+
+  function sharedContext() {
+    if (!context) return {}
+    const now = Date.now()
+    if (!daily && (!session || now - lastActivity >= 1800000 || now - sessionStart >= 86400000)) {
+      session = eventUUID()
+      sessionStart = now
     }
+    lastActivity = now
+    const props = context(session)
+    if (!daily) Object.assign(props, { $session_id: session, $window_id: windowId, $pageview_id: viewId })
+    if (snapshot && !daily && allowed('$feature_flag_called')) {
+      const active: string[] = []
+      for (const [key, { value }] of snapshot.flags) {
+        props['$feature/' + key] = value
+        if (value !== false) active.push(key)
+      }
+      props.$active_feature_flags = active
+    }
+    return props
+  }
+
+  function enqueueEvent(event: string, properties: Readonly<Props>, id: string, control = false, uuid?: string): boolean {
+    if (!hasSpace() || event.length > 500 || !event.trim() || encoder.encode(event).length > 500 || !isRecord(properties)) return false
     const timestamp = new Date().toISOString()
     let json: string
     try {
-      const props: Record<string, unknown> = { __proto__: null, ...properties, $lib: 'porcupine-browser', $lib_version: SDK_VERSION }
-      // The PostHog endpoint treats this field as another credential.
+      const input = control || event === '$exception' ? { ...properties } :
+        { ...sharedContext(), ...profiles.properties(), ...properties }
+      const filtered = options.beforeSend ? options.beforeSend(event, input) : input
+      if (!isRecord(filtered)) return false
+      const props: Props = { __proto__: null, ...filtered, $lib: 'porcupine-browser', $lib_version: SDK_VERSION }
       delete props.token
+      delete props.distinct_id
       if (typeof props.toJSON === 'function') delete props.toJSON
-      json = JSON.stringify({ event, uuid: eventUUID(), distinct_id: distinctId, timestamp, properties: props })
+      if (!control && !legacy) {
+        for (const key of ['$set', '$set_once', '$unset', '$anon_distinct_id', '$process_person_profile']) delete props[key]
+      }
+      json = JSON.stringify({ event, uuid: uuid ?? eventUUID(), distinct_id: id, timestamp, properties: props })
     } catch {
       return false
     }
@@ -471,44 +598,19 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     return destination.enqueue({ json, bytes, expiresAt: performance.now() + maxEventAgeMs })
   }
 
-  function queueException(error: unknown, location?: Parameters<typeof exception>[1]): boolean {
-    if (capturingException || !hasSpace()) return false
+  function queueException(properties: Props): boolean {
+    if (!allowed('$exception') || !hasSpace()) return false
     const now = performance.now()
     if (now >= exceptionWindowEnds) {
       exceptionWindowEnds = now + exceptionWindowMs
       exceptionCount = 0
     }
     if (exceptionCount >= maxExceptionsPerWindow) return false
-
-    capturingException = true
-    try {
-      const queued = capture('$exception', {
-        $exception_list: [exception(error, location)],
-        $exception_build_id: buildId,
-        $exception_release: release,
-      })
-      if (queued) exceptionCount++
-      return queued
-    } catch {
-      return false
-    } finally {
-      capturingException = false
-    }
-  }
-
-  function captureException(error: unknown): boolean {
-    return queueException(error)
-  }
-
-  function onError(event: ErrorEvent): void {
-    if (event.error == null && !event.message) return
-    queueException(event.error ?? event.message, {
-      filename: event.filename, lineno: event.lineno, colno: event.colno,
-    })
-  }
-
-  function onUnhandledRejection(event: PromiseRejectionEvent): void {
-    queueException(event.reason)
+    const queued = enqueueEvent('$exception', {
+      ...properties, $exception_build_id: buildId, $exception_release: release,
+    }, legacy || daily ? distinctId : eventUUID())
+    if (queued) exceptionCount++
+    return queued
   }
 
   function onVisibilityChange(): void {
@@ -516,7 +618,9 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
   }
 
   function disable(): void {
+    if (!enabled) return
     enabled = false
+    listeners.clear()
     flagRequest?.controller.abort()
     flagRequest = undefined
     flagResult = Promise.resolve(false)
@@ -524,23 +628,63 @@ export function init(publicKey: string, options: BrowserOptions): BrowserClient 
     exposures.clear()
     analytics.disable()
     exceptions.disable()
-    pageWindow?.removeEventListener('error', onError)
-    pageWindow?.removeEventListener('unhandledrejection', onUnhandledRejection)
+    for (const stop of cleanup.splice(0)) stop()
     pageWindow?.removeEventListener('pagehide', flush)
     pageDocument?.removeEventListener('visibilitychange', onVisibilityChange)
   }
 
-  if (flagsEndpoint) setFeatureFlagContext(isRecord(options.feature_flags) ? options.feature_flags : undefined)
-  if (options.capture_exceptions === true) {
-    pageWindow?.addEventListener('error', onError)
-    pageWindow?.addEventListener('unhandledrejection', onUnhandledRejection)
+  const initialFlags = isRecord(options.feature_flags) ? options.feature_flags : undefined
+  if (flagsEndpoint) setFeatureFlagContext(initialFlags)
+  const profiles = createProfiles({
+    enabled: options.profiles === true, active: () => enabled, currentId: () => distinctId,
+    anonymousId: initialFlags?.distinct_id ? undefined : distinctId,
+    uuid: eventUUID,
+    send: (event, props, id) => {
+      if (flagsEndpoint && encoder.encode(id).length > 255) return false
+      return enqueueEvent(event, props, id, true)
+    },
+    changeId(id) {
+      distinctId = id
+      session = ''
+      viewId = undefined
+      exposures.clear()
+      if (withContext) context = createContext(pageWindow, pageDocument)
+      if (flagsEndpoint) void setFeatureFlagContext({ distinct_id: id, flag_keys: initialFlags?.flag_keys })
+    },
+  })
+
+  const autoErrors = allowed('$exception') && (options.capture_exceptions ?? !legacy)
+  const reporter = createExceptions(pageWindow, autoErrors,
+    autoErrors && (options.capture_console_errors ?? !legacy), queueException, !legacy)
+  cleanup.push(reporter.stop)
+  try {
+    if (pageWindow && pageDocument) {
+      if (legacy) {
+        if (options.capture_pageview !== false) capture('$pageview')
+      } else {
+        const automatic = (name: string) => allowed(name) &&
+          (options.capture_pageview !== false || (name !== '$pageview' && name !== '$bot_pageview'))
+        cleanup.push(installNavigation(pageWindow, pageDocument, automatic, (name, props) => {
+          if (!allowed(name)) return false
+          const uuid = name !== '$pageleave' && typeof props.$pageview_id === 'string' ? props.$pageview_id : undefined
+          if (uuid) viewId = uuid
+          return enqueueEvent(name, props, distinctId, false, uuid)
+        }))
+        cleanup.push(installDom(pageWindow, pageDocument, allowed, capture, options.dom))
+        if (allowed('$web_vitals') && typeof PerformanceObserver !== 'undefined') cleanup.push(installVitals(capture))
+      }
+    }
+    pageWindow?.addEventListener('pagehide', flush)
+    pageDocument?.addEventListener('visibilitychange', onVisibilityChange)
+  } catch (error) {
+    disable()
+    throw error
   }
-  pageWindow?.addEventListener('pagehide', flush)
-  pageDocument?.addEventListener('visibilitychange', onVisibilityChange)
-  if (pageWindow && pageDocument && options.capture_pageview !== false) capture('$pageview')
 
   return {
-    capture, captureException, disable, getFeatureFlag, getFeatureFlagPayload, isFeatureEnabled,
+    ...profiles.methods, capture, flush, disable, onFeatureFlags,
+    captureException: error => allowed('$exception') && reporter.report(error),
+    getFeatureFlag, getFeatureFlagPayload, isFeatureEnabled,
     ready: () => flagResult, reloadFeatureFlags, setFeatureFlagContext,
   }
 }

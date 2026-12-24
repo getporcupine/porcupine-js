@@ -584,7 +584,7 @@ test('classic bundle exposes the same public interface', async () => {
   const source = await readFile(new URL('../dist/porcupine.js', import.meta.url), 'utf8')
   const context = {}
   runInNewContext(source, context)
-  assert.deepEqual(Object.keys(context.Porcupine).sort(), ['init', 'initCloud'])
+  assert.deepEqual(Object.keys(context.Porcupine).sort(), ['createClient', 'init', 'initCloud'])
 })
 
 test('captureException uses the cookieless queue with bounded, sanitized stack frames', async t => {
