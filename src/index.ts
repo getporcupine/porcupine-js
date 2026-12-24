@@ -633,7 +633,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     pageDocument?.removeEventListener('visibilitychange', onVisibilityChange)
   }
 
-  const initialFlags = isRecord(options.feature_flags) ? options.feature_flags : undefined
+  const initialFlags = typeof options.feature_flags === 'object' ? options.feature_flags : undefined
   if (flagsEndpoint) setFeatureFlagContext(initialFlags)
   const profiles = createProfiles({
     enabled: options.profiles === true, active: () => enabled, currentId: () => distinctId,
