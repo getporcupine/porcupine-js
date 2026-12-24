@@ -109,3 +109,14 @@ test('bootstrap and local overrides never emit exposure events', async t => {
   client.flush()
   assert.equal(events.length, 2)
 })
+
+test('enrollment needs both profile permission and a selected event', t => {
+  for (const [profiles, builtInEvents, accepted] of [[false, 'all', false], [true, [], false], [true, 'all', true]]) {
+    const { client, events } = setup(t, { profiles, builtInEvents })
+    assert.equal(client.updateEarlyAccessFeatureEnrollment('beta', true), accepted)
+    client.flush()
+    assert.equal(events.length, Number(accepted))
+    if (accepted) assert.deepEqual(events[0].properties.$set, { '$feature_enrollment/beta': true })
+    client.disable()
+  }
+})

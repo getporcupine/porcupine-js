@@ -100,7 +100,7 @@ async function journey(browser, { posthog, builtInEvents }) {
     await page.goto(landing, { referer: 'https://news.example.test/' })
     await page.evaluate(options => {
       window.client = options.builtInEvents !== undefined
-        ? Porcupine.init('pc_ci_test', options)
+        ? Porcupine.createClient('pc_ci_test', options)
         : posthog.init('pc_ci_test', options)
     }, posthog ?? { api_host: origin, builtInEvents, feature_flags: true })
     if (posthog) {

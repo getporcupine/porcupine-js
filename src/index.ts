@@ -8,7 +8,7 @@ import { installVitals } from './vitals.js'
 const catalog = [
   '$pageview', '$pageleave', '$bot_pageview', '$screen', '$autocapture', '$dead_click',
   '$rageclick', '$copy_autocapture', '$web_vitals', '$exception', '$feature_flag_called',
-  '$experiment_exposure',
+  '$experiment_exposure', '$feature_enrollment_update',
 ] as const
 export type BuiltInEvent = typeof catalog[number]
 type Props = Record<string, unknown>
@@ -77,6 +77,7 @@ export interface BrowserClient extends ProfileMethods {
   flush(): void
   /** Values supplied for local testing never record exposures. Clear with {}. */
   overrideFeatureFlags(values: Readonly<Record<string, FeatureFlagValue>>): void
+  updateEarlyAccessFeatureEnrollment(key: string, enrolled: boolean, stage?: string): boolean
   onFeatureFlags(listener: (success: boolean) => void): () => void
   /** Return whether the event entered the local queue. */
   capture(event: string, properties?: Readonly<Record<string, unknown>>): boolean
@@ -213,7 +214,10 @@ export function initCloud(publicKey: string, options?: CloudBrowserOptions | Omi
 }
 
 export function init(publicKey: string, options: BrowserOptions | (ClientOptions & { api_host: string })): BrowserClient {
-  if (options && 'builtInEvents' in options) return createClient(publicKey, options)
+  if (options && 'builtInEvents' in options) {
+    browserEndpoint(options.api_host, '/batch/')
+    return createClient(publicKey, options)
+  }
   return startClient(publicKey, options)
 }
 
@@ -279,6 +283,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   let flagIdentity = distinctId
   let flagsBody = ''
   let snapshot: FlagSnapshot | undefined
+  let flagGeneration = 0
   let flagRequest: { controller: AbortController; result: Promise<boolean> } | undefined
   let flagResult = Promise.resolve(false)
   const exposures = new Map<string, Map<string, Set<FeatureFlagValue>>>()
@@ -288,8 +293,9 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     if (flagRequest) return flagRequest.result
     const controller = new AbortController()
     const body = flagsBody
+    const generation = ++flagGeneration
     flagResult = Promise.resolve().then(() => loadFlags(flagsEndpoint, controller, body)).then(success => {
-      if (!controller.signal.aborted && enabled && flagsBody === body) {
+      if (generation === flagGeneration && enabled) {
         lastResult = success
         notify(success)
       }
@@ -351,7 +357,10 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     snapshot = undefined
     lastResult = undefined
     if (flagsBody) bootstrap.clear()
-    if (flagIdentity !== nextId && !daily) session = ''
+    if (flagIdentity !== nextId && !daily) {
+      session = ''
+      if (flagsBody) overrides.clear()
+    }
     flagIdentity = nextId
     if (!daily) distinctId = nextId
     flagsBody = nextBody
@@ -574,6 +583,17 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     return enabled && pendingEvents < maxQueueEvents && pendingBytes < maxQueueBytes
   }
 
+  function updateEarlyAccessFeatureEnrollment(key: string, enrolled: boolean, stage?: string): boolean {
+    const field = '$feature_enrollment/' + key
+    if (!allowed('$feature_enrollment_update') || !options.profiles ||
+        typeof key !== 'string' || !key.trim() || encoder.encode(field).length > 200 ||
+        typeof enrolled !== 'boolean' || (stage !== undefined && typeof stage !== 'string')) return false
+    return enqueueEvent('$feature_enrollment_update', {
+      $feature_flag: key, $feature_enrollment: enrolled, $feature_enrollment_stage: stage,
+      $set: { [field]: enrolled },
+    }, distinctId, true)
+  }
+
   function capture(event: string, properties: Readonly<Props> = {}): boolean {
     if (typeof event !== 'string' || (event.trimStart().startsWith('$') && !allowed(event))) return false
     return enqueueEvent(event, properties, distinctId)
@@ -717,7 +737,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   return {
     ...profiles.methods, capture, flush, disable, onFeatureFlags, overrideFeatureFlags,
     captureException: error => allowed('$exception') && reporter.report(error),
-    getFeatureFlag, getFeatureFlagPayload, isFeatureEnabled,
+    getFeatureFlag, getFeatureFlagPayload, isFeatureEnabled, updateEarlyAccessFeatureEnrollment,
     ready: () => flagResult, reloadFeatureFlags, setFeatureFlagContext,
   }
 }
