@@ -117,9 +117,10 @@ export function installDom(win: Window, doc: Document, enabled: (name: string) =
   capture: (name: string, props: Props) => boolean, fields: DomFields = {}) {
   const cleanup: (() => void)[] = []
   function listen(source: EventTarget, types: string[], handler: EventListener) {
+    const options = { capture: true }
     for (const type of types) {
-      source.addEventListener(type, handler, true)
-      cleanup.push(() => source.removeEventListener(type, handler, true))
+      source.addEventListener(type, handler, options)
+      cleanup.push(() => source.removeEventListener(type, handler, options))
     }
   }
 

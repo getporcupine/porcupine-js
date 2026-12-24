@@ -23,11 +23,16 @@ try {
 
   const consumer = join(temp, 'consumer.mts')
   await writeFile(consumer, `
-import { initCloud, init, type BrowserClient } from '@getporcupine/browser'
+import { createClient, initCloud, init, type BrowserClient } from '@getporcupine/browser'
 
 const cloud: BrowserClient = initCloud('pc_ci_package_test')
 const selfHosted: BrowserClient = init('pc_ci_package_test', { api_host: 'https://analytics.example.test' })
-for (const client of [cloud, selfHosted]) {
+const selected = createClient('pc_ci_package_test', { builtInEvents: ['$pageview'], dom: { maskText: true } })
+if (false) {
+  // @ts-expect-error a selection is mandatory on the new client
+  createClient('pc_ci_package_test', {})
+}
+for (const client of [cloud, selfHosted, selected]) {
   if (!client.capture('package_test')) throw new Error('SDK capture failed')
   client.disable()
 }
@@ -43,6 +48,7 @@ console.log(import.meta.resolve('@getporcupine/browser/porcupine.js'))
   const classic = await readFile(fileURLToPath(classicURL))
   const browser = {}
   runInNewContext(classic.toString('utf8'), browser)
+  assert.equal(typeof browser.Porcupine?.createClient, 'function')
   assert.equal(typeof browser.Porcupine?.init, 'function')
   assert.equal(typeof browser.Porcupine?.initCloud, 'function')
 

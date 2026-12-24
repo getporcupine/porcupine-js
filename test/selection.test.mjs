@@ -93,3 +93,19 @@ test('linking and reset keep queued identities stable through a batch', t => {
   assert.notEqual(events[3].distinct_id, events[0].distinct_id)
   assert.notEqual(events[3].distinct_id, 'member')
 })
+
+test('bootstrap and local overrides never emit exposure events', async t => {
+  const { client, events } = setup(t, {
+    builtInEvents: 'all', feature_flags: true, bootstrap: { demo: 'blue' },
+  })
+  assert.equal(client.getFeatureFlag('demo'), 'blue')
+  await client.ready()
+  client.overrideFeatureFlags({ demo: false })
+  assert.equal(client.isFeatureEnabled('demo'), false)
+  client.flush()
+  assert.equal(events.length, 0)
+  client.overrideFeatureFlags({})
+  assert.equal(client.getFeatureFlag('demo'), 'pink')
+  client.flush()
+  assert.equal(events.length, 2)
+})

@@ -18,6 +18,7 @@ export interface ClientOptions extends Omit<BrowserOptions, 'api_host'> {
   identity?: 'daily' | 'memory'
   context?: boolean
   profiles?: boolean
+  bootstrap?: Readonly<Record<string, FeatureFlagValue>>
   dom?: DomFields
   capture_console_errors?: boolean
   beforeSend?: (event: string, properties: Props) => Props | null
@@ -72,7 +73,10 @@ export interface FeatureFlagContext {
 }
 
 export interface BrowserClient extends ProfileMethods {
+  /** Ask idle queues to start sending now. Delivery continues asynchronously. */
   flush(): void
+  /** Values supplied for local testing never record exposures. Clear with {}. */
+  overrideFeatureFlags(values: Readonly<Record<string, FeatureFlagValue>>): void
   onFeatureFlags(listener: (success: boolean) => void): () => void
   /** Return whether the event entered the local queue. */
   capture(event: string, properties?: Readonly<Record<string, unknown>>): boolean
@@ -204,7 +208,7 @@ function acknowledgment(value: unknown, count: number): Outcome {
 }
 
 /** Initialize capture against Porcupine Cloud. */
-export function initCloud(publicKey: string, options?: CloudBrowserOptions): BrowserClient {
+export function initCloud(publicKey: string, options?: CloudBrowserOptions | Omit<ClientOptions, 'api_host'>): BrowserClient {
   return init(publicKey, { ...options, api_host: 'https://api.getporcupine.eu' })
 }
 
@@ -251,6 +255,27 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   const listeners = new Set<(success: boolean) => void>()
   let lastResult: boolean | undefined
   const cleanup: (() => void)[] = []
+  function localValues(values: Readonly<Record<string, FeatureFlagValue>>) {
+    if (!isRecord(values)) throw new TypeError('Expected a flag map')
+    const result = new Map<string, FeatureFlagValue>()
+    for (const [key, value] of Object.entries(values)) {
+      if (!key || (typeof value !== 'boolean' && typeof value !== 'string')) throw new TypeError('Invalid local flag')
+      result.set(key, value)
+    }
+    return result
+  }
+  const bootstrap = localValues(options.bootstrap ?? {})
+  let overrides = new Map<string, FeatureFlagValue>()
+  function overrideFeatureFlags(values: Readonly<Record<string, FeatureFlagValue>>) {
+    if (!enabled) return
+    overrides = localValues(values)
+    notify(true)
+  }
+  function notify(success: boolean) {
+    for (const listener of listeners) {
+      try { listener(success) } catch { /* Isolate subscriber errors. */ }
+    }
+  }
   let flagIdentity = distinctId
   let flagsBody = ''
   let snapshot: FlagSnapshot | undefined
@@ -266,9 +291,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     flagResult = Promise.resolve().then(() => loadFlags(flagsEndpoint, controller, body)).then(success => {
       if (!controller.signal.aborted && enabled && flagsBody === body) {
         lastResult = success
-        for (const listener of listeners) {
-          try { listener(success) } catch { /* Isolate subscriber errors. */ }
-        }
+        notify(success)
       }
       return success
     })
@@ -308,7 +331,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   function onFeatureFlags(listener: (success: boolean) => void) {
     if (!enabled) return () => {}
     listeners.add(listener)
-    if (lastResult !== undefined) listener(lastResult)
+    if (lastResult !== undefined || overrides.size || bootstrap.size) listener(lastResult ?? true)
     return () => { listeners.delete(listener) }
   }
 
@@ -327,6 +350,8 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     flagRequest = undefined
     snapshot = undefined
     lastResult = undefined
+    if (flagsBody) bootstrap.clear()
+    if (flagIdentity !== nextId && !daily) session = ''
     flagIdentity = nextId
     if (!daily) distinctId = nextId
     flagsBody = nextBody
@@ -368,6 +393,9 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   }
 
   function getFeatureFlag(key: string, options?: { send_event?: boolean }): FeatureFlagValue | undefined {
+    if (!enabled) return undefined
+    if (overrides.has(key)) return overrides.get(key)
+    if (!snapshot && bootstrap.has(key)) return bootstrap.get(key)
     return readFlag(key, options?.send_event !== false)?.value ?? (snapshot && !snapshot.partial ? false : undefined)
   }
 
@@ -377,6 +405,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   }
 
   function getFeatureFlagPayload(key: string): FeatureFlagPayload | undefined {
+    if (overrides.has(key)) return undefined
     const payload = snapshot?.flags.get(key)?.payload
     if (payload === undefined) return undefined
     try {
@@ -621,6 +650,8 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     if (!enabled) return
     enabled = false
     listeners.clear()
+    overrides.clear()
+    bootstrap.clear()
     flagRequest?.controller.abort()
     flagRequest = undefined
     flagResult = Promise.resolve(false)
@@ -646,6 +677,8 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
     changeId(id) {
       distinctId = id
       session = ''
+      bootstrap.clear()
+      overrides.clear()
       viewId = undefined
       exposures.clear()
       if (withContext) context = createContext(pageWindow, pageDocument)
@@ -682,7 +715,7 @@ function startClient(publicKey: string, options: BrowserOptions & Partial<Client
   }
 
   return {
-    ...profiles.methods, capture, flush, disable, onFeatureFlags,
+    ...profiles.methods, capture, flush, disable, onFeatureFlags, overrideFeatureFlags,
     captureException: error => allowed('$exception') && reporter.report(error),
     getFeatureFlag, getFeatureFlagPayload, isFeatureEnabled,
     ready: () => flagResult, reloadFeatureFlags, setFeatureFlagContext,

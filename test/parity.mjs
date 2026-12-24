@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { gunzipSync } from 'node:zlib'
 import { chromium } from 'playwright'
 
 const origin = 'https://shop.example.test'
@@ -16,9 +18,10 @@ const flags = {
   },
 }
 
-// Keep the stock collector defaults. Only override transport to inspect unbatched JSON.
+// Keep stock collectors, request unbatched JSON and allow the Playwright browser.
+// PostHog checks navigator.webdriver even with a normal Chrome user agent.
 // Both PostHog profiles use the full, locally bundled SDK without a CDN loader.
-const stock = { api_host: origin, request_batching: false, disable_compression: true }
+const stock = { api_host: origin, opt_out_useragent_filter: true, request_batching: false, disable_compression: true }
 const full = {
   ...stock,
   capture_pageview: 'history_change',
@@ -43,6 +46,16 @@ const html = `<!doctype html><title>Catalog</title><style>body { margin: 0; heig
   </form>
   <script src="/sdk.js"></script>`
 
+function decode(request, url) {
+  const body = request.postDataBuffer()
+  if (!body?.length) throw new Error('Empty event body at ' + url.pathname)
+  if (body[0] === 0x1f && body[1] === 0x8b) return JSON.parse(gunzipSync(body).toString())
+  const raw = body.toString()
+  const data = raw.startsWith('data=') ? new URLSearchParams(raw).get('data') : raw
+  // PostHog may use bare base64 text for beacons and form-encoded base64 for fetch.
+  return JSON.parse(url.searchParams.get('compression') === 'base64' ? Buffer.from(data, 'base64').toString() : data)
+}
+
 async function journey(browser, { posthog, builtInEvents }) {
   // HeadlessChrome triggers bot-specific behavior. Exercise the human route here.
   const page = await browser.newPage({
@@ -55,7 +68,7 @@ async function journey(browser, { posthog, builtInEvents }) {
   const unexpected = []
   try {
     page.setDefaultTimeout(5000)
-    await page.route('**/*', async route => {
+    await page.context().route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
       if (url.origin === origin) {
@@ -69,7 +82,13 @@ async function journey(browser, { posthog, builtInEvents }) {
         }
         if (url.pathname === '/flags/') return route.fulfill({ json: flags })
         if (['/batch/', '/i/v0/e/', '/e/', '/capture/'].includes(url.pathname)) {
-          const wire = request.postDataJSON()
+          let wire
+          try {
+            wire = decode(request, url)
+          } catch (error) {
+            unexpected.push(error.message)
+            return route.abort()
+          }
           const batch = Array.isArray(wire) ? wire : wire.batch ?? [wire]
           events.push(...batch)
           return route.fulfill({ json: { status: 1, durability: 'buffered', received: batch.length } })
@@ -92,7 +111,7 @@ async function journey(browser, { posthog, builtInEvents }) {
 
     assert.deepEqual(await page.evaluate(() => {
       const variants = [client.getFeatureFlag('checkout'), client.getFeatureFlag('checkout')]
-      client.capture('checkout_started', { cart: { quantity: 2 } })
+      if (!client.capture('checkout_started', { cart: { quantity: 2 } })) throw new Error('Custom event dropped')
       return variants
     }), ['compact', 'compact'])
 
@@ -128,20 +147,22 @@ async function journey(browser, { posthog, builtInEvents }) {
       Promise.reject(new Error('rejection fixture'))
       await Promise.all([thrown, rejected])
     })
-    const exit = posthog || builtInEvents === 'all'
-      ? page.waitForResponse(response => response.request().postData()?.includes('"$pageleave"'), { timeout: 5000 })
-      : undefined
     await page.evaluate(() => {
       dispatchEvent(new PageTransitionEvent('pagehide'))
       if (window.Porcupine) client.flush()
     })
-    await exit
+    // Wait for the decoded event, including when Chromium sends it as a beacon.
+    const last = posthog || builtInEvents === 'all' ? '$pageleave' : builtInEvents[0] ?? 'checkout_started'
+    const count = last === '$pageview' ? 4 : 1
+    const deadline = Date.now() + 5000
+    while (properties(events, last).length < count && !unexpected.length && Date.now() < deadline) await delay(20)
+    assert.equal(properties(events, last).length, count, last)
     await page.waitForLoadState('networkidle')
     assert.deepEqual(unexpected, [])
     return events
   } catch (error) {
     const profile = posthog ? (posthog === stock ? 'stock' : 'full') : builtInEvents
-    throw new Error(JSON.stringify({ profile, unexpected, received: events.map(e => e.event) }), { cause: error })
+    throw new Error(JSON.stringify({ profile, unexpected, failure: error.message, received: events.map(e => e.event) }), { cause: error })
   } finally {
     await page.close()
   }
